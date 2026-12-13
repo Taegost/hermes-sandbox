@@ -32,13 +32,13 @@ When a shared reusable workflow exists for Docker image CI/CD, use it as a calle
 
 1. Defines triggers (version tags, PRs, schedule, manual dispatch)
 2. Calls the reusable workflow with `uses:` pointing to the shared repo at a pinned version tag
-3. Passes required inputs and explicitly maps only the required secrets
+3. Passes the required inputs and `secrets: inherit`, scoped by a least-privilege `permissions:` block (`id-token: write` so Cosign keyless signing can get an OIDC token, `contents: read`)
 
-The caller workflow should be ~17 lines — triggers plus one job calling the reusable workflow.
+The caller workflow stays small — triggers plus one job calling the reusable workflow (~27 lines in this repo). One trade-off to know: `secrets: inherit` passes every secret configured on the caller repository to the shared workflow, so keep the caller repo's secret set minimal — the three Docker Hub values below are all the pipeline consumes.
 
 ## Why This Matters
 
-1. **Avoids duplicated effort** — Multi-arch builds via QEMU/Buildx, Cosign keyless signing via Sigstore, Docker Hub README sync, and semver tag expansion (`1.2.3` → `1.2`, `1`, `latest`) are all handled by the shared workflow.
+1. **Avoids duplicated effort** — Multi-arch builds via QEMU/Buildx, Cosign keyless signing via Sigstore, Docker Hub README sync, and semver tag expansion (`v2.0.0` → `2.0.0`, `v2.0.0`, `2.0`, `v2.0`, `2`, `v2`, `latest`, `sha-<short>`) are all handled by the shared workflow.
 2. **Consistent CI across repos** — All repos using the same shared workflow get identical build, sign, and publish behavior.
 3. **Centralized maintenance** — Updates to the shared workflow (action version bumps, new features) propagate to all callers on the next run.
 4. **Multi-arch for free** — The shared workflow builds `linux/amd64` and `linux/arm64` by default. No extra configuration needed; the only cost is longer CI time.
@@ -56,7 +56,6 @@ The caller workflow should be ~17 lines — triggers plus one job calling the re
 
 ```yaml
 name: Build and Publish
-
 on:
   push:
     tags:
@@ -67,30 +66,36 @@ on:
   schedule:
     - cron: '0 4 * * 1'
   workflow_dispatch:
-
+    inputs:
+      enable_from_cache:
+        description: 'Read from the Docker layer cache on this manual run (default: false, always pulls fresh base image layers)'
+        required: false
+        default: false
+        type: boolean
 jobs:
   build:
-    uses: Taegost/shared-workflows/.github/workflows/docker-build-push.yml@v1.0.0
+    permissions:
+      id-token: write
+      contents: read
+    uses: Taegost/shared-workflows/.github/workflows/docker-build-push.yml@v2.0.0
     with:
       event_name: ${{ github.event_name }}
-    secrets:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-      DOCKERHUB_IMAGENAME: ${{ secrets.DOCKERHUB_IMAGENAME }}
+      enable_from_cache: ${{ inputs.enable_from_cache || false }}
+    secrets: inherit
 ```
 
 ### Trigger behavior
 
 | Trigger | Behavior |
 |---------|----------|
-| Push `v1.2.3` tag | Builds, pushes tags `1.2.3`, `1.2`, `1`, `latest`, `sha-<short>`, signs with Cosign |
-| PR to `main` | Build-only validation (no push, no sign) |
-| Weekly schedule (Monday 04:00 UTC) | Builds with `latest` + `sha-<short>` tags |
-| Manual dispatch | Builds from the Actions tab |
+| Push `v2.0.0` tag | Builds, pushes tags `2.0.0`, `v2.0.0`, `2.0`, `v2.0`, `2`, `v2`, `latest`, `sha-<short>` (both v-prefixed and unprefixed semver forms), signs once per digest with Cosign keyless, syncs README to the Docker Hub description |
+| PR to `main` | Build-only validation (no push, no sign, no README sync) |
+| Weekly schedule (Monday 04:00 UTC) | Builds with `latest` + `sha-<short>` tags only (no semver tags) |
+| Manual dispatch | Builds from the Actions tab; optional `enable_from_cache` boolean input (default `false` — fresh base-image layers) |
 
 ### Required repository secrets
 
-These must be configured in the repo's Settings > Secrets and variables > Actions:
+These must be configured in the repo's Settings > Secrets and variables > Actions. `secrets: inherit` passes all of the caller repo's secrets to the shared workflow, so keep the caller's secret set to just what the pipeline consumes:
 
 - `DOCKERHUB_USERNAME` — Docker Hub username
 - `DOCKERHUB_TOKEN` — Docker Hub access token (Account Settings > Security)

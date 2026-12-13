@@ -1,4 +1,4 @@
-FROM nikolaik/python-nodejs:python3.13-nodejs22@sha256:fae60eff1ab41e4bae4ef271f49cd2459edb13b1e61495b6d211ed2ca1e0d3f9
+FROM nikolaik/python-nodejs:python3.14-nodejs26@sha256:5674f96c29b35b6dba2229f6255375c285692cc6874bf276feda0fea417aa2ad
 
 # Install system packages required by Hermes Agent's shell-based workflow
 RUN apt-get update && \
@@ -14,8 +14,11 @@ RUN apt-get update && \
     rm -f /etc/ssh/ssh_host_* && \
     rm -rf /var/lib/apt/lists/*
 
-# Install Claude Code CLI (latest at build time)
-RUN npm install -g @anthropic-ai/claude-code
+# Install Claude Code CLI (latest at build time).
+# npm 12 blocks package postinstall scripts by default (npm 11 accepts the
+# flag harmlessly); the scoped allow keeps Claude Code's postinstall — which
+# installs the claude binary — runnable (mirrors the hermes-agent wrapper).
+RUN npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code
 
 # Remove base image user 'pn' to avoid confusion
 RUN if id pn > /dev/null 2>&1; then userdel -r pn || true; fi
@@ -36,8 +39,10 @@ RUN mkdir -p /var/run/sshd
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-EXPOSE 2222
+# The image ships no sshd_config: sshd runs package defaults (port 22).
+# Port/auth hardening is applied by the deployment's managed configuration
+# (e.g., a Kubernetes ConfigMap) — see README.
+EXPOSE 22
 
 # sshd runs as root (it drops privileges to the authenticated user).
-# Security is enforced by sshd_config: key-only auth, no passwords.
 ENTRYPOINT ["/entrypoint.sh"]
