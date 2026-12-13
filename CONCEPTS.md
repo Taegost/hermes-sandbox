@@ -13,3 +13,11 @@ The execution environment (Docker container) where Hermes Agent runs commands. T
 ## SSH Backend
 
 A specific type of sandbox that uses SSH for communication with Hermes Agent. The image itself runs sshd on OpenSSH package defaults (port 22, no baked configuration); the deployment's managed configuration (e.g., the homelab Kubernetes ConfigMap) applies the non-standard port (2222) and passwordless key-based authentication. Supports ControlMaster connection reuse with a 5-minute keepalive. Authorized keys are mounted at runtime via Kubernetes Secrets, not baked into the image.
+
+## Runtime Smoke
+
+The local verification gate a release tag must pass before it is cut: build the image from the pinned base digest, run it, and execute the delivered binaries (`claude --version`, `node -v`, `python3 -V`) as the `hermes` user. Build-green CI does not substitute — PR builds are build-only validation with no runtime check, and arm64 has no runtime harness anywhere in the pipeline, so runtime claims stay scoped to amd64.
+
+## Deployment-Managed Configuration
+
+Service configuration (sshd in particular) supplied by the operator's deployment — a Kubernetes ConfigMap, an Ansible template, or whatever method they choose — rather than baked into the image. The image runs OpenSSH package defaults and owns no SSH configuration; port choice and all auth hardening belong to the deployment.
