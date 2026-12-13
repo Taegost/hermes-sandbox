@@ -2,6 +2,7 @@
 title: "feat: Bump base image to Python 3.14 / Node 26 (align with hermes-agent v1.0.2)"
 type: feat
 date: 2026-12-13
+status: completed
 ---
 
 # feat: Bump base image to Python 3.14 / Node 26 (align with hermes-agent v1.0.2)
