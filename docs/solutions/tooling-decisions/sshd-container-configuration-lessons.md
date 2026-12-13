@@ -1,8 +1,8 @@
 ---
 title: "Container sshd configuration lessons for non-root SSH backends"
 date: 2026-06-21
-last_updated: 2026-06-22
-last_updated_note: "Added lessons 9-14 from PR review rounds 4-6: AllowUsers, minimal capabilities, digest pinning, error preservation, id vs getent, entrypoint key generation logic"
+last_updated: 2026-12-13
+last_updated_note: "Reframed for the v2.0.0 image (base python3.14-nodejs26): the image ships no sshd_config and runs OpenSSH package defaults — the operator supplies all sshd configuration externally (Kubernetes ConfigMap, Ansible template, or another method they choose). Lessons reworded to address the operator-supplied configuration; digest-pinning and Dockerfile examples updated to the new tag+digest; the sshd_config example retitled as an externally-supplied configuration."
 category: docs/solutions/tooling-decisions
 module: hermes-agent-ssh-backend
 problem_type: tooling_decision
@@ -33,7 +33,9 @@ tags:
 
 ## Context
 
-When building a Docker image that runs `sshd` as a service for an AI agent sandbox, several assumptions from standard Docker practices broke down. The base image is `nikolaik/python-nodejs:python3.13-nodejs22` (Debian Trixie), and the container must accept SSH connections on port 2222 with key-only authentication. The initial implementation plan contained incorrect assumptions about how OpenSSH's sshd operates in a containerized environment. Each produced a distinct failure mode during build or runtime testing.
+Running `sshd` as the primary service in an AI agent sandbox container breaks several assumptions from standard Docker practice. The hermes-sandbox image (v2.0.0) builds from `nikolaik/python-nodejs:python3.14-nodejs26` (Debian 13, trixie) and ships **no `sshd_config`**: sshd runs the OpenSSH package defaults (port 22, `StrictModes yes`, Debian's default password-authentication posture). Listening on port 2222 with key-only authentication is the deployment's choice, not the image's — it is applied by the operator's managed configuration. The image-baked `sshd_config` was removed deliberately (commit 28ca2c5): the operator owns sshd setup, whether via a Kubernetes ConfigMap, an Ansible template, or another method they choose.
+
+Most lessons below were learned during the original June 2026 builds, when the image still baked its own `sshd_config` (on the earlier `python3.13-nodejs22` base). Their technical content remains valid — but read every directive named here as something the operator's supplied configuration should set, not something the image provides. The initial implementation plan contained incorrect assumptions about how OpenSSH's sshd operates in a containerized environment. Each produced a distinct failure mode during build or runtime testing.
 
 A subsequent security review identified additional hardening gaps: baked-in host keys, missing `PermitRootLogin no`, an absolute `AuthorizedKeysFile` path that extended the auth surface to all system users, and overly broad key generation. These findings are documented in the security hardening section below.
 
@@ -78,7 +80,7 @@ sshd needs root privileges for two things:
 - **Reading host keys**: Host key files are owned by root with mode `600`. A non-root sshd process cannot read them.
 - **Privilege separation**: sshd uses a privilege separation model where it starts as root, pre-authenticates in a chroot, then drops to the authenticated user's UID. This model requires initial root access.
 
-**What is correct:** sshd runs as root but drops privileges to the authenticated user's UID after authentication. Security is enforced through `sshd_config` (key-only auth, no passwords), not through running the sshd process itself as non-root.
+**What is correct:** sshd runs as root but drops privileges to the authenticated user's UID after authentication. Security is enforced through the operator's supplied sshd configuration (key-only auth, no passwords), not through running the sshd process itself as non-root.
 
 ### 3. Host keys must be generated at runtime, not baked into the image
 
@@ -88,7 +90,7 @@ The initial fix moved key generation to `docker build` (`RUN ssh-keygen -A`), wh
 
 Additionally, the `openssh-server` package postinst script generates host keys during `apt-get install`, so even removing `RUN ssh-keygen -A` from the Dockerfile was insufficient — the package installer already created keys.
 
-**What is correct:** Generate host keys at runtime in `entrypoint.sh`, but only the specific types referenced in `sshd_config` (RSA and Ed25519). Remove keys created by the package postinst script during the build. Use existence and writability checks to handle read-only volume mounts gracefully:
+**What is correct:** Generate host keys at runtime in `entrypoint.sh`, but only the key types the operator's configuration declares (RSA and Ed25519 here). Remove keys created by the package postinst script during the build. Use existence and writability checks to handle read-only volume mounts gracefully:
 
 ```dockerfile
 RUN apt-get install -y openssh-server && \
@@ -134,7 +136,7 @@ Investigation confirmed the `hermes` user existed correctly (verified via `getpw
 Authentication refused: bad ownership or modes for file /home/hermes/.ssh/authorized_keys
 ```
 
-**What is correct:** Set `StrictModes no` when authorized_keys files are mounted from external sources. This relaxes sshd's file ownership checks while still requiring the key itself to be valid.
+**What is correct:** The operator's supplied configuration should set `StrictModes no` when authorized_keys files are mounted from external sources (the image itself runs the Debian package default, `StrictModes yes`). This relaxes sshd's file ownership checks while still requiring the key itself to be valid.
 
 **Why StrictModes yes is not an option:** Docker `-v` mounts retain the host file's UID (e.g., uid 1000 on the host), which fails sshd's ownership checks. K8s Secret `subPath` mounts create files owned by root (uid 0) with mode 0600, which would satisfy `StrictModes yes`. However, since this image must support both Docker and Kubernetes deployments, `StrictModes no` is required. Docker compatibility is a project requirement.
 
@@ -144,7 +146,7 @@ Authentication refused: bad ownership or modes for file /home/hermes/.ssh/author
 
 **What went wrong:** The original `sshd_config` did not set `PermitRootLogin`. OpenSSH defaults to `prohibit-password`, which still allows key-based root login. Since the `AuthorizedKeysFile` was an absolute path (`/home/hermes/.ssh/authorized_keys`), any key in the mounted file could authenticate as root.
 
-**What is correct:** Always set `PermitRootLogin no` explicitly. The default `prohibit-password` is a common misconfiguration in containerized SSH setups where operators assume key-only auth is sufficient.
+**What is correct:** Always set `PermitRootLogin no` explicitly in the operator's supplied configuration. The default `prohibit-password` is a common misconfiguration in containerized SSH setups where operators assume key-only auth is sufficient.
 
 ### 7. AuthorizedKeysFile must use %h for per-user scoping
 
@@ -182,7 +184,7 @@ Apply the same pattern for any package that writes secrets during installation (
 
 **What went wrong:** Without `AllowUsers hermes`, sshd authenticates any unix account that presents a valid public key. Base images include standard system accounts (e.g., `www-data`, `daemon`) with valid shells. `PermitRootLogin no` blocks root but not these other accounts.
 
-**What is correct:** Add `AllowUsers hermes` to `sshd_config` after `PermitRootLogin no`. This makes the allowed-user list explicit and independent of which accounts happen to exist in the image.
+**What is correct:** Add `AllowUsers hermes` to the operator's supplied configuration, right after `PermitRootLogin no`. This makes the allowed-user list explicit and independent of which accounts happen to exist in the image.
 
 ### 10. Minimal capabilities for sshd containers
 
@@ -208,19 +210,19 @@ securityContext:
 
 ### 11. Pin base images to digests for supply chain security
 
-**What went wrong:** `FROM nikolaik/python-nodejs:python3.13-nodejs22` references a mutable tag. If the upstream image is updated or compromised, the next `docker build` silently pulls the new image.
+**What went wrong:** `FROM nikolaik/python-nodejs:python3.14-nodejs26` references a mutable tag. If the upstream image is updated or compromised, the next `docker build` silently pulls the new image.
 
 **What is correct:** Pin the base image to its current digest:
 
 ```dockerfile
-FROM nikolaik/python-nodejs:python3.13-nodejs22@sha256:<digest>
+FROM nikolaik/python-nodejs:python3.14-nodejs26@sha256:5674f96c29b35b6dba2229f6255375c285692cc6874bf276feda0fea417aa2ad
 ```
 
 Keep the tag for human readability alongside the digest. Get the current digest with:
 
 ```bash
-docker pull nikolaik/python-nodejs:python3.13-nodejs22
-docker inspect nikolaik/python-nodejs:python3.13-nodejs22 --format='{{index .RepoDigests 0}}'
+docker pull nikolaik/python-nodejs:python3.14-nodejs26
+docker inspect nikolaik/python-nodejs:python3.14-nodejs26 --format='{{index .RepoDigests 0}}'
 ```
 
 ### 12. Preserve error output in entrypoint scripts
@@ -278,7 +280,7 @@ done
 
 5. **Baked-in secrets are extractable from image layers** — Private keys, certificates, and tokens embedded in image layers can be extracted via `docker save` or registry access. Generate secrets at runtime, clean up after package installers.
 
-6. **OpenSSH defaults are not safe defaults** — `PermitRootLogin prohibit-password` allows key-based root login. `AuthorizedKeysFile` without `%h` extends auth to all users. Always set these explicitly.
+6. **OpenSSH defaults are not safe defaults** — `PermitRootLogin prohibit-password` allows key-based root login. `AuthorizedKeysFile` without `%h` extends auth to all users. Always set these explicitly in the operator's supplied configuration.
 
 7. **Docker and Kubernetes have different mount semantics** — Docker `-v` mounts retain host UID ownership; K8s Secret `subPath` mounts create root-owned files. Configuration that works in one may fail in the other. When supporting both, choose the more permissive option.
 
@@ -289,6 +291,7 @@ done
 ## When to Apply
 
 - Building any Docker image that runs `sshd` as the primary service
+- Supplying sshd configuration to a config-free image (Kubernetes ConfigMap, Ansible template, or equivalent)
 - Using Debian or Ubuntu base images with OpenSSH 8.2+
 - Mounting SSH keys or authorized_keys from Kubernetes Secrets or Docker volumes
 - Deploying sshd containers with `cap_drop ALL` or `no-new-privileges`
@@ -300,7 +303,9 @@ done
 
 ## Examples
 
-### Corrected sshd_config
+### Example: operator-supplied sshd_config (ConfigMap, Ansible template, or equivalent)
+
+The image ships no `sshd_config` — the operator supplies one through the mechanism they choose. In this project's homelab deployment the file comes from a Kubernetes ConfigMap mounted as a volume; a file rendered by an Ansible template works equally well. Example configuration for the deployment (port 2222, key-only):
 
 ```sshd_config
 Port 2222
@@ -324,10 +329,26 @@ HostKey /etc/ssh/ssh_host_ed25519_key
 LogLevel INFO
 ```
 
-### Corrected Dockerfile (relevant sections)
+Supplied as a ConfigMap volume in the deployment manifest (excerpt):
+
+```yaml
+containers:
+  - name: hermes-sandbox
+    volumeMounts:
+      - name: sshd-config
+        mountPath: /etc/ssh/sshd_config
+        subPath: sshd_config
+        readOnly: true
+volumes:
+  - name: sshd-config
+    configMap:
+      name: hermes-sandbox-sshd-config
+```
+
+### Dockerfile example (relevant sections)
 
 ```dockerfile
-FROM nikolaik/python-nodejs:python3.13-nodejs22@sha256:<digest>
+FROM nikolaik/python-nodejs:python3.14-nodejs26@sha256:5674f96c29b35b6dba2229f6255375c285692cc6874bf276feda0fea417aa2ad
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends openssh-server && \
@@ -339,14 +360,16 @@ RUN if id pn > /dev/null 2>&1; then userdel -r pn || true; fi
 
 # ... (user setup, sshd privilege separation directory) ...
 
-COPY sshd_config /etc/ssh/sshd_config
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-EXPOSE 2222
+# The image ships no sshd_config: sshd runs package defaults (port 22).
+# All port/auth hardening is applied by the deployment's managed configuration
+# (Kubernetes ConfigMap, Ansible template, or the operator's chosen method).
+EXPOSE 22
 
 # sshd runs as root (drops privileges after auth).
-# Security is enforced by sshd_config: key-only auth, no passwords.
+# Security is enforced by the operator-supplied configuration: key-only auth, no passwords.
 ENTRYPOINT ["/entrypoint.sh"]
 ```
 
@@ -356,7 +379,7 @@ ENTRYPOINT ["/entrypoint.sh"]
 #!/bin/bash
 set -e
 
-# Generate only the host key types referenced in sshd_config (RSA + Ed25519)
+# Generate only the host key types the operator's configuration declares (RSA + Ed25519)
 # If keys already exist (e.g., mounted from a Kubernetes Secret), use them as-is.
 # sshd will fail with a clear error if a key is corrupt or unreadable.
 for key_type in rsa ed25519; do

@@ -12,4 +12,4 @@ The execution environment (Docker container) where Hermes Agent runs commands. T
 
 ## SSH Backend
 
-A specific type of sandbox that uses SSH for communication with Hermes Agent. The SSH backend listens on a non-standard port (2222), uses passwordless key-based authentication, and supports ControlMaster connection reuse with a 5-minute keepalive. Authorized keys are mounted at runtime via Kubernetes Secrets, not baked into the image.
+A specific type of sandbox that uses SSH for communication with Hermes Agent. The image itself runs sshd on OpenSSH package defaults (port 22, no baked configuration); the deployment's managed configuration (e.g., the homelab Kubernetes ConfigMap) applies the non-standard port (2222) and passwordless key-based authentication. Supports ControlMaster connection reuse with a 5-minute keepalive. Authorized keys are mounted at runtime via Kubernetes Secrets, not baked into the image.
